@@ -1,0 +1,302 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require "time"
+require "uri"
+require_relative "../lib/reaper"
+
+module Reaper
+  # CLI entry point. One target in, a crawl + injection pass out. Point it at a
+  # URL and it discovers parameters, poisons them and confirms what sticks.
+  class CLI
+    def self.start(argv)
+      new.run(argv)
+    end
+
+    def run(argv)
+      @options = parse(argv)
+      resolve_target
+      $stdout.puts Banner.render unless @options[:no_banner]
+
+      reporter = Reporter.new
+      apply_login(reporter) if @options[:login]
+      client   = build_client
+
+      if @options[:data]
+        reporter.section("Target (JSON API)")
+        json = JsonSurface.point(@options[:url], read_data(@options[:data]), method: @options[:method])
+        unless json
+          warn "error: --data must be valid, non-empty JSON (object or array)"
+          return
+        end
+        points = [json]
+      else
+        reporter.section("Crawl")
+        points = Crawler.new(
+          client:    client,
+          seed:      @options[:url],
+          max_depth: @options[:depth]
+        ).collect
+      end
+
+      points << HeaderSurface.point(@options[:url]) unless @options[:no_headers]
+      reporter.points(points)
+      return if points.empty?
+
+      oob = start_oob(reporter)
+
+      reporter.section("Attack")
+      findings = Engine.new(
+        client:   client,
+        points:   points,
+        threads:  @options[:threads],
+        only:     @options[:only],
+        oob:      oob,
+        exploit:  @options[:exploit],
+        on_event: lambda do |event, payload|
+          case event
+          when :point   then reporter.scanning(payload)
+          when :finding then reporter.finding(payload)
+          end
+        end
+      ).run
+
+      warn_resilience(reporter, client)
+      reporter.summary(findings)
+      write_report(reporter, points, findings) if @options[:output]
+    rescue Interrupt
+      warn "\naborted by user"
+      exit 130
+    ensure
+      @oob&.stop
+    end
+
+    private
+
+    def start_oob(reporter)
+      return nil if @options[:no_oob]
+
+      reporter.section("OOB listener")
+      host, port = parse_bind(@options[:oob_bind])
+      @oob = Oob.new(
+        bind_host: host,
+        bind_port: port,
+        base_url:  @options[:oob_url],
+        domain:    @options[:oob_domain],
+        answer_ip: @options[:oob_ip] || host
+      )
+
+      if @oob.start
+        extra = @options[:oob_domain] ? " + DNS for *.#{@options[:oob_domain]}" : ""
+        reporter.note("catching callbacks on #{@oob.base_url}#{extra}")
+        @oob
+      else
+        reporter.note("could not bind #{@options[:oob_bind]} (#{@oob.error&.class}) - blind checks disabled")
+        @oob = nil
+      end
+    end
+
+    def parse_bind(spec)
+      host, port = spec.to_s.split(":", 2)
+      [host.to_s.empty? ? "127.0.0.1" : host, (port || "8899").to_i]
+    end
+
+    def warn_resilience(reporter, client)
+      if client.waf
+        reporter.section("Resilience")
+        reporter.note("WAF fingerprinted: #{client.waf} - findings may be filtered; try --delay/--rate, rotate -A/-H or --proxy")
+      end
+      if client.throttled?
+        reporter.section("Resilience") unless client.waf
+        reporter.note("target rate-limited #{client.throttle_count}x (429) - retried with backoff; slow down with --rate N or --delay")
+      end
+    end
+
+    def write_report(reporter, points, findings)
+      reporter.write_json(@options[:output], {
+        target:       @options[:url],
+        generated_at: Time.now.utc.iso8601,
+        tool:         "reaper #{VERSION}",
+        points:       points.map { |p| { method: p.method, url: p.base_url, params: p.params.keys, origin: p.origin, location: p.location || p.method } },
+        findings:     findings.map(&:to_h)
+      })
+    end
+
+    def apply_login(reporter)
+      unless @options[:login_data]
+        warn "error: --login requires --login-data"
+        exit 2
+      end
+
+      reporter.section("Login")
+      result = Login.perform(build_client,
+                             url:        @options[:login],
+                             data:       read_data(@options[:login_data]),
+                             token_path: @options[:login_token],
+                             csrf:       @options[:csrf],
+                             csrf_url:   @options[:csrf_url],
+                             csrf_field: @options[:csrf_field])
+
+      reporter.note("csrf token '#{result.csrf}' scraped from the form") if result.csrf
+
+      if result.error
+        reporter.note("login failed (status #{result.status}): #{result.error} - continuing unauthenticated")
+        return
+      end
+
+      if result.cookie_header
+        merge_header("Cookie", result.cookie_header)
+        names = result.cookie_header.split("; ").map { |pair| pair.split("=").first }.join(", ")
+        reporter.note("session cookie captured (#{names})")
+      end
+      if result.token
+        merge_header("Authorization", "Bearer #{result.token}")
+        reporter.note("bearer token captured from '#{@options[:login_token]}'")
+      end
+    end
+
+    # Cookie accumulates, everything else replaces
+    def merge_header(key, value)
+      existing = @options[:headers][key]
+      @options[:headers][key] = key == "Cookie" && existing ? "#{existing}; #{value}" : value
+    end
+
+    def read_data(spec)
+      return spec unless spec.start_with?("@")
+
+      File.read(spec[1..])
+    rescue Errno::ENOENT
+      warn "error: data file not found: #{spec[1..]}"
+      exit 2
+    end
+
+    def build_client
+      HttpClient.new(
+        timeout:    @options[:timeout],
+        insecure:   @options[:insecure],
+        proxy:      @options[:proxy],
+        user_agent: @options[:user_agent],
+        headers:    @options[:headers],
+        delay:      @options[:delay],
+        jitter:     @options[:jitter],
+        rate:       @options[:rate],
+        retries:    @options[:retries]
+      )
+    end
+
+    def resolve_target
+      @options[:url] ||= @leftover&.shift
+      unless @options[:url]
+        warn "error: a target url is required. Example: reaper http://target/search?q=x"
+        exit 2
+      end
+      @options[:url] = "http://#{@options[:url]}" unless @options[:url].match?(%r{\Ahttps?://}i)
+      URI(@options[:url])
+    rescue URI::Error
+      warn "error: could not parse target url"
+      exit 2
+    end
+
+    KNOWN_CHECKS = %i[ssti sqli nosqli xss lfi cmdi ssrf blind-ssrf xxe mass-assign crlf redirect].freeze
+
+    def parse(argv)
+      options = default_options
+
+      parser = OptionParser.new do |o|
+        o.banner = "usage: reaper TARGET [options]\n" \
+                   "       crawls the target, injects into every parameter and confirms hits\n\n"
+
+        o.on("-u", "--url URL", "target url (also accepted as a positional arg)") { |v| options[:url] = v }
+        o.on("-d", "--depth N", Integer, "crawl depth (default 1)") { |v| options[:depth] = v }
+        o.on("--data DATA", "JSON body to inject into (or @file); switches to API mode") { |v| options[:data] = v }
+        o.on("--method M", "http method for --data: post (default), put, patch, delete") { |v| options[:method] = v.strip.downcase.to_sym }
+        o.on("--no-headers", "skip injecting into request headers") { options[:no_headers] = true }
+        o.on("-t", "--threads N", Integer, "concurrent workers (default 8)") { |v| options[:threads] = v }
+        o.on("-T", "--timeout SEC", Integer, "per-request timeout (default 12)") { |v| options[:timeout] = v }
+        o.on("--delay SEC", Float, "delay before each request per worker (default 0)") { |v| options[:delay] = v }
+        o.on("--jitter FRAC", Float, "randomise --delay by +/- this fraction, e.g. 0.3") { |v| options[:jitter] = v }
+        o.on("--rate N", Integer, "cap total requests per second across all workers") { |v| options[:rate] = v }
+        o.on("--retry N", Integer, "retry 429/503 up to N times with backoff (default 2)") { |v| options[:retries] = v }
+        o.on("--only a,b,c", Array, "run only these checks: #{KNOWN_CHECKS.join(', ')}") do |v|
+          options[:only] = v.map { |name| name.strip.downcase.to_sym }
+        end
+        o.on("-H", "--header 'K: V'", "extra request header, repeatable") do |v|
+          key, value = v.split(":", 2)
+          options[:headers][key.strip] = value.to_s.strip
+        end
+        o.on("-A", "--user-agent UA", "custom user agent") { |v| options[:user_agent] = v }
+        o.on("--proxy URL", "route requests through an http proxy") { |v| options[:proxy] = v }
+        o.on("--secure", "verify TLS certificates (off by default)") { options[:insecure] = false }
+        o.on("--no-exploit", "confirm SSTI only, skip the engine fingerprint + RCE step") { options[:exploit] = false }
+
+        o.separator ""
+        o.separator "  authentication:"
+        o.on("--login URL", "log in here (POST) before scanning, then hold the session") { |v| options[:login] = v }
+        o.on("--login-data DATA", "credentials for --login: JSON or form-encoded (or @file)") { |v| options[:login_data] = v }
+        o.on("--login-token PATH", "pull a bearer token from this JSON field of the login response") { |v| options[:login_token] = v }
+        o.on("--csrf", "scrape the anti-CSRF token from the login form first (Django/Rails/.NET)") { options[:csrf] = true }
+        o.on("--csrf-url URL", "page to scrape the CSRF token from (default: the --login url)") { |v| options[:csrf_url] = v }
+        o.on("--csrf-field NAME", "exact hidden field name of the CSRF token (default: auto-detect)") { |v| options[:csrf_field] = v }
+
+        o.separator ""
+        o.separator "  out-of-band (blind SSRF / XXE):"
+        o.on("--oob-bind HOST:PORT", "OOB listener bind (default 127.0.0.1:8899)") { |v| options[:oob_bind] = v }
+        o.on("--oob-url URL", "callback base url the target reaches (default http://<bind>)") { |v| options[:oob_url] = v }
+        o.on("--oob-domain DOMAIN", "enable subdomain tokens + DNS catcher (needs the zone delegated)") { |v| options[:oob_domain] = v }
+        o.on("--oob-ip IP", "A record the DNS catcher answers with") { |v| options[:oob_ip] = v }
+        o.on("--no-oob", "disable the out-of-band listener (blind checks off)") { options[:no_oob] = true }
+
+        o.separator ""
+        o.on("-o", "--output FILE", "write a JSON report") { |v| options[:output] = v }
+        o.on("--no-banner", "suppress the banner") { options[:no_banner] = true }
+        o.on("-v", "--version", "print version and exit") do
+          puts "reaper #{VERSION}"
+          exit
+        end
+        o.on("-h", "--help", "show this help and exit") do
+          puts o
+          exit
+        end
+      end
+
+      parser.parse!(argv)
+      validate_checks(options[:only])
+      @leftover = argv
+      options
+    rescue OptionParser::ParseError => e
+      warn "error: #{e.message}"
+      exit 2
+    end
+
+    def validate_checks(only)
+      return if only.nil?
+
+      unknown = only - KNOWN_CHECKS
+      return if unknown.empty?
+
+      warn "error: unknown check(s): #{unknown.join(', ')}"
+      warn "       valid checks are: #{KNOWN_CHECKS.join(', ')}"
+      exit 2
+    end
+
+    def default_options
+      {
+        depth:      1,
+        threads:    8,
+        timeout:    12,
+        delay:      0,
+        jitter:     0,
+        retries:    2,
+        method:     :post,
+        exploit:    true,
+        insecure:   true,
+        headers:    {},
+        user_agent: HttpClient::DEFAULT_UA,
+        oob_bind:   "127.0.0.1:8899"
+      }
+    end
+  end
+end
+
+Reaper::CLI.start(ARGV)

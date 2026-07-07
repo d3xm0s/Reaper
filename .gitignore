@@ -1,0 +1,10 @@
+# lab runtime artifacts
+lab/wwwroot/
+
+# scan output
+*.json
+report.*
+
+# editor / os
+*.swp
+.DS_Store

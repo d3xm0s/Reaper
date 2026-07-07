@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: syntax check
+        run: |
+          for f in bin/reaper lab/vulnserver.rb lib/reaper.rb lib/reaper/*.rb; do
+            ruby -c "$f"
+          done
+
+      - name: tests
+        run: ruby -Ilib -Itest -e 'Dir["test/*_test.rb"].sort.each { |f| load f }'
